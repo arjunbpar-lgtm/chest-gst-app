@@ -134,4 +134,3 @@ class ExcelReader:
         df_copy = df.copy()
         df_copy[column] = pd.to_datetime(df_copy[column], errors="coerce")
         return df_copy
-```
