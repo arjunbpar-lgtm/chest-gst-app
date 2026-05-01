@@ -37,80 +37,54 @@ class SalesProcessor:
         return self.raw_df
 
     def clean_hsn(self) -> None:
-        """
-        Clean the HSN column (truncate to first 6 digits, remove invalid rows).
-        """
+        """ Validate and clean the HSN column. HSN must be numeric and at least 6 digits. Invalid rows are moved to exceptions_df. """
         if self.raw_df is None:
             raise ValueError("No data loaded. Call load_data() first.")
-        
         df = self.raw_df.copy()
-        
-        # Find HSN column (case-insensitive)
+        # Locate HSN column
         hsn_col = None
         for col in df.columns:
-            if col.strip().lower() == 'hsn':
+            if col.strip().lower() == "hsn":
                 hsn_col = col
                 break
-        
         if hsn_col is None:
-            raise ValueError("HSN column not found in the data.")
-        
-        # Convert to string, strip whitespace
-        df[hsn_col] = df[hsn_col].astype(str).str.strip()
-        
-        # Remove rows where HSN is empty, 'nan', or 'NaN'
-        mask = df[hsn_col].ne('') & df[hsn_col].ne('nan') & df[hsn_col].ne('NaN')
-        df = df[mask].copy()
-        
-        # Truncate HSN to first 6 digits
+            raise ValueError("HSN column not found.")
+        # Extract numeric digits
+        df[hsn_col] = df[hsn_col].astype(str).str.extract(r"(\d+)")
+        # Identify invalid rows
+        invalid_mask = df[hsn_col].isna() | (df[hsn_col].str.len() < 6)
+        # Store exceptions
+        self.exceptions_df = df[invalid_mask].copy()
+        # Keep valid rows
+        df = df[~invalid_mask].copy()
+        # Truncate to 6 digits
         df[hsn_col] = df[hsn_col].str[:6]
-        
-        # Rename column to 'hsn' for consistency
-        if hsn_col != 'hsn':
-            df.rename(columns={hsn_col: 'hsn'}, inplace=True)
-        
+        # Normalize column name
+        if hsn_col != "hsn":
+            df.rename(columns={hsn_col: "hsn"}, inplace=True)
         self.raw_df = df
 
     def split_sales_returns(self) -> None:
-        """
-        Split the data into sales and returns based on transaction type.
-        Assumes a column 'transaction_type' or similar indicates sales vs returns.
-        If no such column exists, treats all as sales.
-        """
+        """ Split dataset into sales and sales returns.
+Rule: taxable_value > 0 → sales taxable_value < 0 → returns """
         if self.raw_df is None:
             raise ValueError("No data loaded. Call load_data() first.")
-        
         df = self.raw_df.copy()
-        
-        # Look for transaction type column (case-insensitive)
-        trans_type_col = None
+        # Locate taxable_value column
+        taxable_col = None
         for col in df.columns:
-            if col.strip().lower() in ['transaction_type', 'trans_type', 'type', 'voucher_type']:
-                trans_type_col = col
+            if col.strip().lower() == "taxable_value":
+                taxable_col = col
                 break
-        
-        if trans_type_col is None:
-            # If no transaction type column, assume all are sales
-            self.sales_df = df.copy()
-            self.returns_df = pd.DataFrame(columns=df.columns)
-            return
-        
-        # Convert to string and strip for comparison
-        df[trans_type_col] = df[trans_type_col].astype(str).str.strip().str.lower()
-        
-        # Define indicators for returns (common terms)
-        return_indicators = ['return', 'refund', 'credit note', 'cn', 'sales return']
-        
-        # Create mask for returns
-        return_mask = df[trans_type_col].isin(return_indicators)
-        
-        # Split the data
-        self.returns_df = df[return_mask].copy()
-        self.sales_df = df[~return_mask].copy()
+        if taxable_col is None:
+            raise ValueError("taxable_value column not found.")
+        # Split sales and returns
+        self.sales_df = df[df[taxable_col] > 0].copy()
+        self.returns_df = df[df[taxable_col] < 0].copy()
 
     def group_sales(self) -> None:
         """
-        Group sales data by Date + HSN + GST Rate and sum taxable values.
+        Group sales data by HSN + CGST% + SGST% and sum taxable values, CGST, SGST.
         """
         if self.sales_df is None:
             raise ValueError("No sales data available. Call split_sales_returns() first.")
@@ -118,17 +92,16 @@ class SalesProcessor:
         df = self.sales_df.copy()
         
         # Find required columns (case-insensitive)
-        date_col = None
         hsn_col = None
         cgst_rate_col = None
         sgst_rate_col = None
         taxable_value_col = None
+        cgst_amount_col = None
+        sgst_amount_col = None
         
         for col in df.columns:
             col_lower = col.strip().lower()
-            if col_lower in ['bill_date', 'date']:
-                date_col = col
-            elif col_lower == 'hsn':
+            if col_lower == 'hsn':
                 hsn_col = col
             elif col_lower in ['cgst_percent', 'cgst_rate']:
                 cgst_rate_col = col
@@ -136,11 +109,13 @@ class SalesProcessor:
                 sgst_rate_col = col
             elif col_lower == 'taxable_value':
                 taxable_value_col = col
+            elif col_lower == 'cgst_amount':
+                cgst_amount_col = col
+            elif col_lower == 'sgst_amount':
+                sgst_amount_col = col
         
         # Check if all required columns exist
         missing = []
-        if date_col is None:
-            missing.append('bill_date/date')
         if hsn_col is None:
             missing.append('hsn')
         if cgst_rate_col is None:
@@ -149,23 +124,35 @@ class SalesProcessor:
             missing.append('sgst_percent/sgst_rate')
         if taxable_value_col is None:
             missing.append('taxable_value')
+        if cgst_amount_col is None:
+            missing.append('cgst_amount')
+        if sgst_amount_col is None:
+            missing.append('sgst_amount')
         
         if missing:
             raise ValueError(f"Missing required columns for grouping: {', '.join(missing)}")
         
-        # Group by the specified columns and sum taxable_value
-        group_cols = [date_col, hsn_col, cgst_rate_col, sgst_rate_col]
-        self.sales_df = df.groupby(group_cols, as_index=False)[taxable_value_col].sum()
+        # Group by the specified columns and sum
+        group_cols = [hsn_col, cgst_rate_col, sgst_rate_col]
+        agg_dict = {
+            taxable_value_col: 'sum',
+            cgst_amount_col: 'sum',
+            sgst_amount_col: 'sum'
+        }
+        grouped = df.groupby(group_cols, as_index=False, sort=False).agg(agg_dict)
         
         # Rename columns to standard names for consistency
         rename_map = {
-            date_col: 'bill_date',
             hsn_col: 'hsn',
             cgst_rate_col: 'cgst_percent',
             sgst_rate_col: 'sgst_percent',
-            taxable_value_col: 'taxable_value'
+            taxable_value_col: 'taxable_value',
+            cgst_amount_col: 'cgst_amount',
+            sgst_amount_col: 'sgst_amount'
         }
-        self.sales_df.rename(columns=rename_map, inplace=True)
+        grouped.rename(columns=rename_map, inplace=True)
+        
+        self.sales_df = grouped
 
     def validate_tax(self) -> None:
         """
@@ -180,6 +167,8 @@ class SalesProcessor:
         taxable_value_col = None
         cgst_percent_col = None
         sgst_percent_col = None
+        cgst_amount_col = None
+        sgst_amount_col = None
         
         for col in df.columns:
             col_lower = col.strip().lower()
@@ -189,6 +178,10 @@ class SalesProcessor:
                 cgst_percent_col = col
             elif col_lower == 'sgst_percent':
                 sgst_percent_col = col
+            elif col_lower == 'cgst_amount':
+                cgst_amount_col = col
+            elif col_lower == 'sgst_amount':
+                sgst_amount_col = col
         
         # Check if all required columns exist
         missing = []
@@ -198,25 +191,47 @@ class SalesProcessor:
             missing.append('cgst_percent')
         if sgst_percent_col is None:
             missing.append('sgst_percent')
+        if cgst_amount_col is None:
+            missing.append('cgst_amount')
+        if sgst_amount_col is None:
+            missing.append('sgst_amount')
         
         if missing:
             raise ValueError(f"Missing required columns for validation: {', '.join(missing)}")
         
-        # Calculate expected GST: taxable_value * (cgst_percent + sgst_percent) / 100
-        df['expected_gst'] = df[taxable_value_col] * (df[cgst_percent_col] + df[sgst_percent_col]) / 100.0
+        # Vectorized validation
+        expected_cgst = df[taxable_value_col] * df[cgst_percent_col] / 100.0
+        expected_sgst = df[taxable_value_col] * df[sgst_percent_col] / 100.0
         
-        # Since we don't have actual CGST/SGST amounts in grouped data,
-        # we'll validate that the expected GST calculation is reasonable
-        # For now, we'll just add a column indicating the expected GST
-        # In a real scenario, we would compare with actual tax amounts
+        # Validate each row; raise exception on first failure
+        for idx in df.index:
+            try:
+                GSTValidator.validate_gst_difference(
+                    expected_cgst.iloc[idx], 
+                    df[cgst_amount_col].iloc[idx], 
+                    tolerance=10.0
+                )
+                GSTValidator.validate_gst_difference(
+                    expected_sgst.iloc[idx], 
+                    df[sgst_amount_col].iloc[idx], 
+                    tolerance=10.0
+                )
+            except Exception as e:
+                raise ValueError(f"GST validation failed at row index {idx}: {str(e)}")
+        
+        # If we get here, all validations passed; we can keep the dataframe as is
         self.sales_df = df
 
-    def process(self) -> None:
+    def process(self) -> tuple:
         """
         Run all processing steps in order.
+
+        Returns:
+            tuple: (sales_df, returns_df, exceptions_df)
         """
         self.load_data()
         self.clean_hsn()
         self.split_sales_returns()
         self.group_sales()
         self.validate_tax()
+        return self.sales_df, self.returns_df, self.exceptions_df
