@@ -1,0 +1,7 @@
+{
+    "name": "Run Test XML",
+    "type": "python",
+    "request": "launch",
+    "module": "modules.test_xml",
+    "cwd": "${workspaceFolder}"
+}
