@@ -32,6 +32,9 @@ def test_purchase_voucher_uses_accounting_view_and_balanced_signs(tmp_path, monk
                 "cgst_amount": 90,
                 "sgst_amount": 90,
                 "igst_amount": 0,
+                "effective_cgst_amount": 90,
+                "effective_sgst_amount": 90,
+                "effective_igst_amount": 0,
             }
         ]
     )
@@ -80,6 +83,9 @@ def test_purchase_voucher_uses_igst_for_interstate_supplier(tmp_path, monkeypatc
                 "cgst_amount": 0,
                 "sgst_amount": 0,
                 "igst_amount": 270,
+                "effective_cgst_amount": 0,
+                "effective_sgst_amount": 0,
+                "effective_igst_amount": 270,
             }
         ]
     )

@@ -70,40 +70,6 @@ class TallyXMLGenerator:
             normalized_rate = self._normalize_rate(raw_rate, self.IGST_SLABS)
         return raw_rate, f"{tax_type} {self._format_rate_label(normalized_rate)}%"
 
-    def _extract_state_code(self, gstin):
-        gstin_text = self._format_text(gstin)
-        if len(gstin_text) == 15 and gstin_text[:2].isdigit():
-            return gstin_text[:2]
-        return ""
-
-    def _determine_tax_mode(self, supplier_state_code, cgst_amount, sgst_amount, igst_amount):
-        has_local_tax = cgst_amount > 0 or sgst_amount > 0
-        has_igst = igst_amount > 0
-        if self.company_state_code and supplier_state_code:
-            return "intra" if supplier_state_code == self.company_state_code else "inter"
-        if has_igst and not has_local_tax:
-            return "inter"
-        return "intra"
-
-    def _build_effective_tax_values(self, supplier_state_code, cgst_amount, sgst_amount, igst_amount):
-        tax_mode = self._determine_tax_mode(
-            supplier_state_code,
-            cgst_amount,
-            sgst_amount,
-            igst_amount,
-        )
-        if tax_mode == "intra":
-            return (
-                self._round_amount(cgst_amount),
-                self._round_amount(sgst_amount),
-                0.0,
-            )
-        return (
-            0.0,
-            0.0,
-            self._round_amount(igst_amount),
-        )
-
     def _collect_required_ledgers(self, df):
         required_ledgers = {self.PURCHASE_LEDGER_NAME}
         for row in df.itertuples(index=False):
@@ -119,16 +85,9 @@ class TallyXMLGenerator:
             )
             required_ledgers.add(supplier_name)
 
-            supplier_state_code = self._extract_state_code(gstin)
-            cgst_amount = self._round_amount(getattr(row, "cgst_amount", 0))
-            sgst_amount = self._round_amount(getattr(row, "sgst_amount", 0))
-            igst_amount = self._round_amount(getattr(row, "igst_amount", 0))
-            effective_cgst, effective_sgst, effective_igst = self._build_effective_tax_values(
-                supplier_state_code,
-                cgst_amount,
-                sgst_amount,
-                igst_amount,
-            )
+            effective_cgst = self._round_amount(getattr(row, "effective_cgst_amount", 0))
+            effective_sgst = self._round_amount(getattr(row, "effective_sgst_amount", 0))
+            effective_igst = self._round_amount(getattr(row, "effective_igst_amount", 0))
 
             if effective_cgst > 0:
                 _, cgst_ledger_name = self._build_tax_ledger_name(
@@ -226,17 +185,10 @@ class TallyXMLGenerator:
                 default="Unknown Supplier",
             )
             voucher_date = getattr(row, "date", getattr(row, "invoice_date", None))
-            supplier_state_code = self._extract_state_code(gstin)
-            cgst_amount = self._round_amount(getattr(row, "cgst_amount", 0))
-            sgst_amount = self._round_amount(getattr(row, "sgst_amount", 0))
-            igst_amount = self._round_amount(getattr(row, "igst_amount", 0))
 
-            effective_cgst, effective_sgst, effective_igst = self._build_effective_tax_values(
-                supplier_state_code,
-                cgst_amount,
-                sgst_amount,
-                igst_amount,
-            )
+            effective_cgst = self._round_amount(getattr(row, "effective_cgst_amount", 0))
+            effective_sgst = self._round_amount(getattr(row, "effective_sgst_amount", 0))
+            effective_igst = self._round_amount(getattr(row, "effective_igst_amount", 0))
             gross_total = round(
                 taxable_value + effective_cgst + effective_sgst + effective_igst,
                 2,

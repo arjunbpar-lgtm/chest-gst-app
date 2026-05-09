@@ -1,349 +1,263 @@
-import pandas as pd
 from services.excel_reader import ExcelReader
+from services.gst_validator import GSTValidator
 from modules.supplier_master import SupplierMaster
+import pandas as pd
+
 
 class PurchaseProcessor:
-    """
-    Process purchase Excel data for GST-to-Tally automation.
-    """
-
-    def __init__(self, file_path: str):
-        """
-        Initialize with the path to the purchase Excel file.
-
-        Args:
-            file_path (str): Path to the Excel file containing purchase data.
-        """
+    def __init__(self, file_path):
         self.file_path = file_path
         self.raw_df = None
         self.purchase_df = None
-        self.exceptions_df = None
+        self.exceptions_df = pd.DataFrame()
         self.supplier_master = SupplierMaster("masters/supplier_master.xlsx")
 
-    def load_data(self) -> pd.DataFrame:
-        """
-        Load the purchase Excel file into raw_df.
+    def _append_exceptions(self, df, reason):
+        if df is None or df.empty:
+            return
+        exception_df = df.copy()
+        exception_df["exception_reason"] = reason
+        self.exceptions_df = pd.concat(
+            [self.exceptions_df, exception_df],
+            ignore_index=True,
+            sort=False,
+        )
 
-        Returns:
-            pd.DataFrame: The loaded data.
+    def _resolve_column(self, df, candidates, target_name=None, required=True):
+        for candidate in candidates:
+            if candidate in df.columns:
+                if target_name and candidate != target_name:
+                    df.rename(columns={candidate: target_name}, inplace=True)
+                    return target_name
+                return candidate
+        if required:
+            raise ValueError(f"Missing required column. Expected one of: {', '.join(candidates)}")
+        return None
 
-        Raises:
-            ValueError: If the loaded DataFrame is empty.
-        """
+    def _prepare_numeric_columns(self, df, columns):
+        for column in columns:
+            if column not in df.columns:
+                df[column] = 0.0
+            df[column] = pd.to_numeric(df[column], errors="coerce").fillna(0.0)
+        return df
+
+    def load_data(self):
         reader = ExcelReader()
         self.raw_df = reader.load_excel(self.file_path)
         if self.raw_df.empty:
             raise ValueError("The loaded DataFrame is empty.")
         return self.raw_df
 
-    def normalize_columns(self) -> None:
-        """
-        Normalize column names: lowercase, strip whitespace, replace spaces with underscore.
-        """
+    def normalize_columns(self):
         if self.raw_df is None:
             raise ValueError("No data loaded. Call load_data() first.")
-        df = self.raw_df.copy()
-        new_columns = {
-            col: col.strip().lower().replace(" ", "_") for col in df.columns
-        }
-        df.rename(columns=new_columns, inplace=True)
-        self.raw_df = df
+        self.raw_df = ExcelReader.normalize_columns(self.raw_df)
 
-    def validate_gstin(self) -> None:
-        """
-        Validate GSTIN: must be exactly 15 characters.
-        Invalid rows moved to exceptions_df.
-        """
+    def validate_gstin(self):
         if self.raw_df is None:
-            raise ValueError("No data loaded. Call load_data() and normalize_columns() first.")
-        df = self.raw_df.copy()
-        # Find GSTIN column (case-insensitive)
-        gstin_col = None
-        for col in df.columns:
-            if col.strip().lower() == 'gstin':
-                gstin_col = col
-                break
-        if gstin_col is None:
-            raise ValueError("GSTIN column not found.")
-        # Convert to string and check length
-        df[gstin_col] = df[gstin_col].astype(str).str.strip()
-        invalid_mask = df[gstin_col].str.len() != 15
-        # Store exceptions
-        if self.exceptions_df is None:
-            self.exceptions_df = df[invalid_mask].copy()
-        else:
-            self.exceptions_df = pd.concat([self.exceptions_df, df[invalid_mask]], ignore_index=True)
-        # Keep valid rows
-        self.raw_df = df[~invalid_mask].copy()
+            raise ValueError("No data loaded. Call load_data() first.")
 
-    def validate_invoice_fields(self) -> None:
-        """
-        Validate invoice number: must not be empty.
-        Invalid rows moved to exceptions_df.
-        """
+        df = self.raw_df.copy()
+        self._resolve_column(df, ["gstin"], target_name="gstin")
+        df["gstin"] = df["gstin"].fillna("").astype(str).str.strip().str.upper()
+
+        invalid_mask = df["gstin"].str.len() != 15
+        self._append_exceptions(df.loc[invalid_mask], "INVALID_GSTIN")
+        self.raw_df = df.loc[~invalid_mask].copy()
+
+    def validate_invoice_fields(self):
         if self.raw_df is None:
-            raise ValueError("No data loaded. Call previous validation steps first.")
-        df = self.raw_df.copy()
-        # Find invoice number column (case-insensitive)
-        invoice_col = None
-        for col in df.columns:
-            if col.strip().lower() in ['invoice_number', 'invoice_no', 'bill_no']:
-                invoice_col = col
-                break
-        if invoice_col is None:
-            raise ValueError("Invoice number column not found.")
-        # Check for NaN or empty strings
-        invalid_mask = df[invoice_col].isna() | (df[invoice_col].astype(str).str.strip() == "")
-        # Store exceptions
-        if self.exceptions_df is None:
-            self.exceptions_df = df[invalid_mask].copy()
-        else:
-            self.exceptions_df = pd.concat([self.exceptions_df, df[invalid_mask]], ignore_index=True)
-        # Keep valid rows
-        self.raw_df = df[~invalid_mask].copy()
+            raise ValueError("No data loaded. Call previous steps first.")
 
-    def validate_dates(self) -> None:
-        """
-        Convert invoice_date to datetime (errors='coerce').
-        Invalid dates (NaT) moved to exceptions_df.
-        """
+        df = self.raw_df.copy()
+        self._resolve_column(
+            df,
+            ["invoice_number", "invoice_no", "bill_no"],
+            target_name="invoice_number",
+        )
+        df["invoice_number"] = df["invoice_number"].fillna("").astype(str).str.strip()
+
+        invalid_mask = df["invoice_number"].eq("")
+        self._append_exceptions(df.loc[invalid_mask], "INVALID_INVOICE_NUMBER")
+        self.raw_df = df.loc[~invalid_mask].copy()
+
+    def validate_dates(self):
         if self.raw_df is None:
-            raise ValueError("No data loaded. Call previous validation steps first.")
-        df = self.raw_df.copy()
-        # Find date column (case-insensitive)
-        date_col = None
-        for col in df.columns:
-            if col.strip().lower() in ['invoice_date', 'date', 'bill_date']:
-                date_col = col
-                break
-        if date_col is None:
-            raise ValueError("Invoice date column not found.")
-        # Convert to datetime
-        df[date_col] = pd.to_datetime(df[date_col], errors="coerce")
-        invalid_mask = df[date_col].isna()
-        # Store exceptions
-        if self.exceptions_df is None:
-            self.exceptions_df = df[invalid_mask].copy()
-        else:
-            self.exceptions_df = pd.concat([self.exceptions_df, df[invalid_mask]], ignore_index=True)
-        # Keep valid rows
-        self.raw_df = df[~invalid_mask].copy()
+            raise ValueError("No data loaded. Call previous steps first.")
 
-    def aggregate_invoice_totals(self) -> None:
-        """
-        Group rows using key: gstin + invoice_number
-        Aggregate: taxable_value, cgst_amount, sgst_amount, igst_amount (sum)
-        Result saved to purchase_df.
-        """
+        df = self.raw_df.copy()
+        date_column = self._resolve_column(
+            df,
+            ["invoice_date", "date", "bill_date", "purchase_date"],
+            target_name="invoice_date",
+        )
+        df[date_column] = pd.to_datetime(df[date_column], errors="coerce")
+
+        invalid_mask = df[date_column].isna()
+        self._append_exceptions(df.loc[invalid_mask], "INVALID_INVOICE_DATE")
+        self.raw_df = df.loc[~invalid_mask].copy()
+
+    def aggregate_invoice_totals(self):
         if self.raw_df is None:
             raise ValueError("No data available. Call validation steps first.")
-        df = self.raw_df.copy()
-        # Find required columns (case-insensitive)
-        gstin_col = None
-        invoice_col = None
-        supplier_name_col = None
-        taxable_value_col = None
-        cgst_amount_col = None
-        sgst_amount_col = None
-        igst_amount_col = None
-        
-        for col in df.columns:
-            col_lower = col.strip().lower()
-            if col_lower == 'gstin':
-                gstin_col = col
-            elif col_lower in ['invoice_number', 'invoice_no', 'bill_no']:
-                invoice_col = col
-            elif col_lower in ['supplier_name', 'supplier', 'vendor_name', 'vendor']:
-                supplier_name_col = col
-            elif col_lower == 'taxable_value':
-                taxable_value_col = col
-            elif col_lower == 'cgst_amount':
-                cgst_amount_col = col
-            elif col_lower == 'sgst_amount':
-                sgst_amount_col = col
-            elif col_lower == 'igst_amount':
-                igst_amount_col = col
-        
-        # Check if all required columns exist
-        missing = []
-        if gstin_col is None:
-            missing.append('gstin')
-        if invoice_col is None:
-            missing.append('invoice_number')
-        if taxable_value_col is None:
-            missing.append('taxable_value')
-        if cgst_amount_col is None:
-            missing.append('cgst_amount')
-        if sgst_amount_col is None:
-            missing.append('sgst_amount')
-        if igst_amount_col is None:
-            missing.append('igst_amount')
-        
-        if missing:
-            raise ValueError(f"Missing required columns for aggregation: {', '.join(missing)}")
-        
-        # Group by the specified columns and sum
-        group_cols = [gstin_col, invoice_col]
-        agg_dict = {
-            taxable_value_col: 'sum',
-            cgst_amount_col: 'sum',
-            sgst_amount_col: 'sum',
-            igst_amount_col: 'sum'
-        }
-        if supplier_name_col is not None:
-            agg_dict[supplier_name_col] = 'first'
-        grouped = df.groupby(group_cols, as_index=False).agg(agg_dict)
-        
-        # Rename columns to standard names for consistency
-        rename_map = {
-            gstin_col: 'gstin',
-            invoice_col: 'invoice_number',
-            taxable_value_col: 'taxable_value',
-            cgst_amount_col: 'cgst_amount',
-            sgst_amount_col: 'sgst_amount',
-            igst_amount_col: 'igst_amount'
-        }
-        if supplier_name_col is not None:
-            rename_map[supplier_name_col] = 'supplier_name'
-        grouped.rename(columns=rename_map, inplace=True)
-        
-        self.purchase_df = grouped
 
-    def validate_tax(self) -> None:
-        """
-        Validate tax amounts: calculate expected tax and compare with actual values.
-        Tolerance = 10.
-        Rows with differences exceeding tolerance are moved to exceptions_df.
-        """
+        df = self.raw_df.copy()
+
+        self._resolve_column(df, ["gstin"], target_name="gstin")
+        self._resolve_column(
+            df,
+            ["invoice_number", "invoice_no", "bill_no"],
+            target_name="invoice_number",
+        )
+        self._resolve_column(
+            df,
+            ["supplier_name", "supplier", "vendor_name", "vendor"],
+            target_name="supplier_name",
+            required=False,
+        )
+        self._resolve_column(
+            df,
+            ["invoice_date", "date", "bill_date", "purchase_date"],
+            target_name="invoice_date",
+            required=False,
+        )
+        self._resolve_column(df, ["taxable_value"], target_name="taxable_value")
+        self._resolve_column(df, ["cgst_amount"], target_name="cgst_amount", required=False)
+        self._resolve_column(df, ["sgst_amount"], target_name="sgst_amount", required=False)
+        self._resolve_column(df, ["igst_amount"], target_name="igst_amount", required=False)
+        self._resolve_column(df, ["cgst_rate", "cgst_percent"], target_name="cgst_rate", required=False)
+        self._resolve_column(df, ["sgst_rate", "sgst_percent"], target_name="sgst_rate", required=False)
+        self._resolve_column(df, ["igst_rate", "igst_percent"], target_name="igst_rate", required=False)
+
+        if "supplier_name" not in df.columns:
+            df["supplier_name"] = ""
+
+        if "invoice_date" not in df.columns:
+            df["invoice_date"] = pd.NaT
+
+        numeric_columns = [
+            "taxable_value",
+            "cgst_amount",
+            "sgst_amount",
+            "igst_amount",
+            "cgst_rate",
+            "sgst_rate",
+            "igst_rate",
+        ]
+        df = self._prepare_numeric_columns(df, numeric_columns)
+
+        df["expected_cgst_amount"] = GSTValidator.calculate_tax_amount(
+            df["taxable_value"], df["cgst_rate"]
+        )
+        df["expected_sgst_amount"] = GSTValidator.calculate_tax_amount(
+            df["taxable_value"], df["sgst_rate"]
+        )
+        df["expected_igst_amount"] = GSTValidator.calculate_tax_amount(
+            df["taxable_value"], df["igst_rate"]
+        )
+
+        aggregated_df = (
+            df.groupby(["gstin", "invoice_number"], as_index=False, sort=False)
+            .agg(
+                {
+                    "taxable_value": "sum",
+                    "cgst_amount": "sum",
+                    "sgst_amount": "sum",
+                    "igst_amount": "sum",
+                    "supplier_name": "first",
+                    "invoice_date": "first",
+                    "expected_cgst_amount": "sum",
+                    "expected_sgst_amount": "sum",
+                    "expected_igst_amount": "sum",
+                }
+            )
+        )
+
+        aggregated_df["date"] = aggregated_df["invoice_date"]
+        self.purchase_df = aggregated_df
+
+    def validate_tax(self):
         if self.purchase_df is None:
             raise ValueError("No purchase data available. Call aggregate_invoice_totals() first.")
-        
+
         df = self.purchase_df.copy()
-        
-        # Find required columns for validation
-        taxable_value_col = None
-        cgst_percent_col = None
-        sgst_percent_col = None
-        igst_percent_col = None
-        cgst_amount_col = None
-        sgst_amount_col = None
-        igst_amount_col = None
-        
-        for col in df.columns:
-            col_lower = col.strip().lower()
-            if col_lower == 'taxable_value':
-                taxable_value_col = col
-            elif col_lower in ['cgst_percent', 'cgst_rate']:
-                cgst_percent_col = col
-            elif col_lower in ['sgst_percent', 'sgst_rate']:
-                sgst_percent_col = col
-            elif col_lower in ['igst_percent', 'igst_rate']:
-                igst_percent_col = col
-            elif col_lower == 'cgst_amount':
-                cgst_amount_col = col
-            elif col_lower == 'sgst_amount':
-                sgst_amount_col = col
-            elif col_lower == 'igst_amount':
-                igst_amount_col = col
-        
-        # Check if all required columns exist
-        missing = []
-        if taxable_value_col is None:
-            missing.append('taxable_value')
-        if cgst_percent_col is None:
-            missing.append('cgst_percent')
-        if sgst_percent_col is None:
-            missing.append('sgst_percent')
-        if igst_percent_col is None:
-            missing.append('igst_percent')
-        if cgst_amount_col is None:
-            missing.append('cgst_amount')
-        if sgst_amount_col is None:
-            missing.append('sgst_amount')
-        if igst_amount_col is None:
-            missing.append('igst_amount')
-        
-        if missing:
-            raise ValueError(f"Missing required columns for tax validation: {', '.join(missing)}")
-        
-        # Vectorized calculations for expected tax amounts
-        expected_cgst = df[taxable_value_col] * df[cgst_percent_col] / 100.0
-        expected_sgst = df[taxable_value_col] * df[sgst_percent_col] / 100.0
-        expected_igst = df[taxable_value_col] * df[igst_percent_col] / 100.0
-        
-        # Compute absolute differences
-        cgst_diff = (expected_cgst - df[cgst_amount_col]).abs()
-        sgst_diff = (expected_sgst - df[sgst_amount_col]).abs()
-        igst_diff = (expected_igst - df[igst_amount_col]).abs()
-        
-        # Mask for rows where any difference > 10
-        mask = (cgst_diff > 10.0) | (sgst_diff > 10.0) | (igst_diff > 10.0)
-        
-        # Split into valid and invalid rows
-        valid_df = df[~mask].copy()
-        invalid_df = df[mask].copy()
-        
-        # Update exceptions_df
-        if self.exceptions_df is None:
-            self.exceptions_df = invalid_df
-        else:
-            self.exceptions_df = pd.concat([self.exceptions_df, invalid_df], ignore_index=True)
-        
-        # Update purchase_df with valid rows
+        df = self._prepare_numeric_columns(
+            df,
+            [
+                "taxable_value",
+                "cgst_amount",
+                "sgst_amount",
+                "igst_amount",
+                "expected_cgst_amount",
+                "expected_sgst_amount",
+                "expected_igst_amount",
+            ],
+        )
+
+        cgst_diff = (df["expected_cgst_amount"] - df["cgst_amount"]).abs()
+        sgst_diff = (df["expected_sgst_amount"] - df["sgst_amount"]).abs()
+        igst_diff = (df["expected_igst_amount"] - df["igst_amount"]).abs()
+
+        invalid_mask = (cgst_diff > 10) | (sgst_diff > 10) | (igst_diff > 10)
+        self._append_exceptions(df.loc[invalid_mask], "INVALID_TAX")
+
+        valid_df = df.loc[~invalid_mask].copy()
+        valid_df.drop(
+            columns=[
+                "expected_cgst_amount",
+                "expected_sgst_amount",
+                "expected_igst_amount",
+            ],
+            inplace=True,
+            errors="ignore",
+        )
         self.purchase_df = valid_df
 
-    def apply_supplier_mapping(self) -> None:
-        """
-        Apply supplier mapping using SupplierMaster.
-        Vectorized merge on gstin to pull supplier_name_final from supplier master.
-        Missing GSTINs fall back to supplier_name; flagged as NOT_IN_MASTER.
-        """
+    def apply_supplier_mapping(self):
         if self.purchase_df is None:
             raise ValueError("No purchase data available. Call aggregate_invoice_totals() first.")
-        
-        # Ensure supplier_master is loaded; use empty DataFrame on failure
+
+        df = self.purchase_df.copy()
+        if "supplier_name" not in df.columns:
+            df["supplier_name"] = ""
+
         try:
             if self.supplier_master.master_df is None:
                 self.supplier_master.load_master()
-        except Exception:
-            self.supplier_master.master_df = pd.DataFrame(
-                columns=['gstin','supplier_name_final']
+            master_df = self.supplier_master.master_df.copy()
+            master_df = ExcelReader.normalize_columns(master_df)
+            if "gstin" not in master_df.columns:
+                raise ValueError("Supplier master is missing gstin column.")
+            if "supplier_name_final" not in master_df.columns:
+                master_df["supplier_name_final"] = ""
+            master_df["gstin"] = master_df["gstin"].fillna("").astype(str).str.strip().str.upper()
+            master_df["supplier_name_final"] = (
+                master_df["supplier_name_final"].fillna("").astype(str).str.strip()
             )
-        
-        # Vectorized merge with supplier master
-        master_map = self.supplier_master.master_df[['gstin','supplier_name_final']].drop_duplicates()
-        
-        df = self.purchase_df.merge(
-            master_map,
-            on='gstin',
-            how='left'
+            master_map = (
+                master_df[["gstin", "supplier_name_final"]]
+                .drop_duplicates(subset=["gstin"], keep="first")
+                .rename(columns={"supplier_name_final": "supplier_name_master"})
+            )
+        except Exception:
+            master_map = pd.DataFrame(columns=["gstin", "supplier_name_master"])
+
+        merged_df = df.merge(master_map, on="gstin", how="left")
+        supplier_found = merged_df["supplier_name_master"].notna()
+        merged_df["supplier_name_master"] = merged_df["supplier_name_master"].fillna("").astype(str)
+
+        merged_df["supplier_name_final"] = merged_df["supplier_name_master"].where(
+            merged_df["supplier_name_master"].str.strip().ne(""),
+            merged_df["supplier_name"],
         )
-        
-        df['supplier_name_final'] = df['supplier_name_final'].fillna(df['supplier_name'])
-        
-        df['supplier_warning'] = df['supplier_name_final'].eq(df['supplier_name']).map({
-            True: 'NOT_IN_MASTER',
-            False: ''
-        })
-        
-        # Ensure required columns exist in final output
-        required_cols = [
-            'gstin', 'invoice_number', 'supplier_name', 'supplier_name_final',
-            'supplier_warning', 'taxable_value', 'cgst_amount', 'sgst_amount', 'igst_amount'
-        ]
-        for col in required_cols:
-            if col not in df.columns:
-                df[col] = ''
-        
-        self.purchase_df = df[required_cols]
+        merged_df["supplier_warning"] = supplier_found.map(
+            {True: "", False: "NOT_IN_MASTER"}
+        )
+        merged_df.drop(columns=["supplier_name_master"], inplace=True, errors="ignore")
 
-    def process(self) -> tuple:
-        """
-        Run all processing steps in order.
+        self.purchase_df = merged_df
 
-        Returns:
-            tuple: (purchase_df, exceptions_df)
-        """
+    def process(self):
         self.load_data()
         self.normalize_columns()
         self.validate_gstin()
@@ -352,4 +266,5 @@ class PurchaseProcessor:
         self.aggregate_invoice_totals()
         self.validate_tax()
         self.apply_supplier_mapping()
+
         return self.purchase_df, self.exceptions_df

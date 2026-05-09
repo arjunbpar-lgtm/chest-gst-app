@@ -1,6 +1,7 @@
 from services.excel_reader import ExcelReader
 from services.gst_validator import GSTValidator
 from modules.supplier_master import SupplierMaster
+from modules.gst_engine import GSTEngine
 import pandas as pd
 
 
@@ -10,7 +11,7 @@ class PurchaseProcessor:
         self.raw_df = None
         self.purchase_df = None
         self.exceptions_df = pd.DataFrame()
-        self.supplier_master = SupplierMaster("masters/supplier_master.xlsx")
+        self.gst_engine = GSTEngine(" 29AABCS1234C1Z5\)
 
     def _append_exceptions(self, df, reason):
         if df is None or df.empty:
@@ -265,6 +266,7 @@ class PurchaseProcessor:
         self.validate_dates()
         self.aggregate_invoice_totals()
         self.validate_tax()
+        self.purchase_df = self.gst_engine.process(self.purchase_df)
         self.apply_supplier_mapping()
 
         return self.purchase_df, self.exceptions_df
